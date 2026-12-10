@@ -7,6 +7,7 @@
  */
 import { sql } from 'drizzle-orm'
 import { db } from '@/config/database'
+import { cashClosingsService } from '@/modules/cash-closings/cash-closings.service'
 import { chipsService } from '@/modules/chips/chips.service'
 import { clientsService } from '@/modules/clients/clients.service'
 import { exchangesService } from '@/modules/exchanges/exchanges.service'
@@ -24,7 +25,7 @@ async function reset() {
   await db.execute(sql`
     TRUNCATE TABLE
       audit_logs, refresh_tokens, exchange_items, exchanges,
-      cash_movements, cash_closings, order_payouts,
+      cash_movements, cash_sessions, cash_closings, order_payouts,
       order_chip_returns, order_payments, order_items, orders,
       chips, clients, settings, users
     RESTART IDENTITY CASCADE
@@ -71,6 +72,10 @@ async function main() {
   }
   const [chip1, chip5, chip10, chip25, chip100] = chips
   if (!chip1 || !chip5 || !chip10 || !chip25 || !chip100) return
+
+  console.log('💵 Cashier...')
+  // Chips and money only move with the cashier open
+  await cashClosingsService.open({ openingCash: 500 * 100 }, sellerActor)
 
   console.log('🧑 Clients...')
   const ana = await clientsService.create(

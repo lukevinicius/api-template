@@ -22,8 +22,22 @@ export interface CashMovement {
 
 export interface CreateCashClosingPayload {
   countedCash: number // in cents, cash counted in the drawer
-  openingCash?: number // in cents, fundo de troco at the start of the period
   notes?: string | null
+}
+
+export interface OpenCashSessionPayload {
+  openingCash: number // in cents, fundo de troco
+  notes?: string | null
+}
+
+/** The cashier open now (caixa aberto). */
+export interface CashSession {
+  id: string
+  code: number
+  openingCash: number
+  notes: string | null
+  openedAt: Date
+  openedBy: { id: string; name: string }
 }
 
 /** An order with money pending at the moment of the closing. */
@@ -94,6 +108,7 @@ export interface CashClosingReport extends MovementTotals {
 export interface CashClosing extends CashClosingReport {
   id: string
   code: number
+  session: { code: number; openedAt: Date; openedByName: string } | null
   closedBy: { id: string; name: string }
   notes: string | null
   createdAt: Date

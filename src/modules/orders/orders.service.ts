@@ -13,6 +13,7 @@ import { ordersModel } from './orders.model'
 import { calculateSettlement } from './orders.settlement'
 import type {
   AddItemPayload,
+  ChipQuantity,
   ClosePayload,
   CloseResult,
   CreateOrderPayload,
@@ -27,9 +28,14 @@ import type {
   PayoutPart,
   SettlePayload,
   UpdateOrderPayload,
+  WalkInBuybackPayload,
+  WalkInSalePayload,
 } from './orders.types'
 
 type LockedOrder = NonNullable<Awaited<ReturnType<typeof ordersModel.lock>>>
+
+/** Who receives a repasse: the client of the order, or a walk-in. */
+type Payee = Pick<Client, 'name' | 'pixKey'>
 
 const statusLabel = {
   OPEN: 'aberta',
@@ -50,7 +56,16 @@ async function lockOpenOrder(tx: Executor, orderId: string) {
     throw new AppError(`Esta comanda já está ${statusLabel[order.status]}`, 400)
   }
 
-  return order
+  // Only client orders (TAB) stay open: walk-in ones are closed on creation
+  if (!order.clientId) {
+    throw new AppError('Venda avulsa não pode ser alterada', 400)
+  }
+
+  return { ...order, clientId: order.clientId }
+}
+
+async function getPayee(tx: Executor, clientId: string | null) {
+  return clientId ? clientsModel.getById(clientId, tx) : null
 }
 
 /**
@@ -180,7 +195,7 @@ async function registerPayment(
 async function registerPayout(
   tx: Transaction,
   order: LockedOrder,
-  client: Client | null,
+  client: Payee | null,
   actor: Actor,
   method: PayoutMethod,
   amount: number,
@@ -285,7 +300,7 @@ async function registerPaymentParts(
 async function registerPayoutParts(
   tx: Transaction,
   order: LockedOrder,
-  client: Client | null,
+  client: Payee | null,
   actor: Actor,
   parts: PayoutPart[],
   max: number,
@@ -328,10 +343,7 @@ async function recordSale(
 }
 
 /** Groups repeated chips and loads their current value. */
-async function loadReturnedChips(
-  tx: Executor,
-  returned: NonNullable<ClosePayload['returnedChips']>,
-) {
+async function loadChips(tx: Executor, returned: ChipQuantity[]) {
   const quantities = new Map<string, number>()
 
   for (const item of returned) {
@@ -345,13 +357,36 @@ async function loadReturnedChips(
   const chips = await chipsModel.getByIds([...quantities.keys()], tx)
 
   if (chips.length !== quantities.size) {
-    throw new AppError('Uma das fichas devolvidas não foi encontrada', 404)
+    throw new AppError('Uma das fichas não foi encontrada', 404)
   }
 
   return chips.map((chip) => {
     const quantity = quantities.get(chip.id) ?? 0
     return { chip, quantity, total: quantity * chip.price }
   })
+}
+
+/** Describes chips like "2x R$ 100,00, 1x R$ 50,00". */
+function describeChips(chips: Awaited<ReturnType<typeof loadChips>>) {
+  return chips
+    .map((item) => `${item.quantity}x ${formatBRL(item.chip.price)}`)
+    .join(', ')
+}
+
+/** The sum of the parts must match the amount exactly. */
+function assertExactParts(
+  parts: { amount: number }[],
+  amount: number,
+  message: string,
+) {
+  const total = parts.reduce((sum, part) => sum + part.amount, 0)
+
+  if (total !== amount) {
+    throw new AppError(
+      `${message} (${formatBRL(total)}) deve ser igual a ${formatBRL(amount)}`,
+      400,
+    )
+  }
 }
 
 export const ordersService = {
@@ -708,9 +743,9 @@ export const ordersService = {
   ): Promise<CloseResult> => {
     return db.transaction(async (tx) => {
       const order = await lockOpenOrder(tx, orderId)
-      const client = await clientsModel.getById(order.clientId, tx)
+      const client = await getPayee(tx, order.clientId)
       const { feeRate } = await settingsModel.get(tx)
-      const returned = await loadReturnedChips(tx, payload.returnedChips ?? [])
+      const returned = await loadChips(tx, payload.returnedChips ?? [])
       const returnedAmount = returned.reduce((sum, item) => sum + item.total, 0)
       const payments = payload.payments ?? []
       const payouts = payload.payouts ?? []
@@ -943,7 +978,7 @@ export const ordersService = {
           )
         }
 
-        const client = await clientsModel.getById(order.clientId, tx)
+        const client = await getPayee(tx, order.clientId)
 
         current.paidOutAmount = await registerPayoutParts(
           tx,
@@ -982,6 +1017,351 @@ export const ordersService = {
       }
 
       return { order: await getDetailsOrFail(orderId, tx), changeAmount }
+    })
+  },
+  /**
+   * Venda avulsa: chips sold without a client and paid in full on the spot
+   * (PIX and/or cash, with troco). The order is created already closed.
+   */
+  sell: async (
+    payload: WalkInSalePayload,
+    actor: Actor,
+  ): Promise<PaymentResult> => {
+    return db.transaction(async (tx) => {
+      const chips = await loadChips(tx, payload.chips)
+      const total = chips.reduce((sum, item) => sum + item.total, 0)
+
+      if (total === 0) {
+        throw new AppError('Escolha as fichas da venda', 400)
+      }
+
+      assertExactParts(payload.payments, total, 'O pagamento')
+
+      const now = new Date()
+      const order = await ordersModel.create(tx, {
+        type: 'SALE',
+        clientId: null,
+        openedById: actor.id,
+        closedById: actor.id,
+        status: 'CLOSED',
+        total,
+        notes: payload.notes?.trim() || null,
+        closedAt: now,
+        settledAt: now,
+      })
+
+      if (!order) {
+        throw new AppError('Não foi possível registrar a venda', 500)
+      }
+
+      for (const item of chips) {
+        const taken = await chipsModel.removeFromStock(
+          item.chip.id,
+          item.quantity,
+          tx,
+        )
+
+        if (!taken) {
+          throw new AppError(
+            `Fichas insuficientes no caixa para a ${chipLabel(item.chip)}. Disponível: ${item.chip.quantity} un.`,
+            400,
+          )
+        }
+
+        await ordersModel.insertItem(tx, {
+          orderId: order.id,
+          chipId: item.chip.id,
+          addedById: actor.id,
+          quantity: item.quantity,
+          unitPrice: item.chip.price,
+          total: item.total,
+        })
+      }
+
+      // Also checks that the cashier is open
+      await recordSale(tx, order.id, total, actor)
+
+      const { changeAmount } = await registerPaymentParts(
+        tx,
+        order,
+        actor,
+        payload.payments,
+        total,
+      )
+
+      await auditsService.log(
+        {
+          actor,
+          action: 'CREATE',
+          entity: 'ORDER',
+          entityId: order.id,
+          description: `Venda avulsa #${order.code}: ${describeChips(chips)} (${formatBRL(total)})`,
+          metadata: {
+            type: 'SALE',
+            total,
+            chips: chips.map((item) => ({
+              chipId: item.chip.id,
+              price: item.chip.price,
+              quantity: item.quantity,
+            })),
+            changeAmount,
+          },
+        },
+        tx,
+      )
+
+      return { order: await getDetailsOrFail(order.id, tx), changeAmount }
+    })
+  },
+  /**
+   * Recompra avulsa: chips handed back by someone without a client order.
+   * The fee is charged and the net value is paid back on the spot.
+   */
+  buyBack: async (
+    payload: WalkInBuybackPayload,
+    actor: Actor,
+  ): Promise<CloseResult> => {
+    return db.transaction(async (tx) => {
+      const { feeRate } = await settingsModel.get(tx)
+      const returned = await loadChips(tx, payload.chips)
+      const returnedAmount = returned.reduce((sum, item) => sum + item.total, 0)
+
+      if (returnedAmount === 0) {
+        throw new AppError('Escolha as fichas da recompra', 400)
+      }
+
+      // Only chips that left the cashier can come back, per chip value
+      await assertInCirculation(
+        tx,
+        new Map(returned.map((item) => [item.chip.id, item.quantity])),
+      )
+
+      const settlement = calculateSettlement({
+        total: 0,
+        paidAmount: 0,
+        returnedAmount,
+        feeRate,
+      })
+      const pixKey = payload.pixKey?.trim() || null
+
+      assertExactParts(payload.payouts, settlement.payoutAmount, 'O repasse')
+
+      if (payload.payouts.some((part) => part.method === 'PIX') && !pixKey) {
+        throw new AppError('Informe a chave PIX para o repasse', 400)
+      }
+
+      const now = new Date()
+      const order = await ordersModel.create(tx, {
+        type: 'BUYBACK',
+        clientId: null,
+        openedById: actor.id,
+        closedById: actor.id,
+        status: 'CLOSED',
+        returnedAmount,
+        feeRate,
+        feeAmount: settlement.feeAmount,
+        payoutAmount: settlement.payoutAmount,
+        notes: payload.notes?.trim() || null,
+        closedAt: now,
+        settledAt: now,
+      })
+
+      if (!order) {
+        throw new AppError('Não foi possível registrar a recompra', 500)
+      }
+
+      for (const item of returned) {
+        await chipsModel.addToStock(item.chip.id, item.quantity, tx)
+      }
+
+      await ordersModel.insertReturns(
+        tx,
+        returned.map((item) => ({
+          orderId: order.id,
+          chipId: item.chip.id,
+          receivedById: actor.id,
+          quantity: item.quantity,
+          unitPrice: item.chip.price,
+          total: item.total,
+        })),
+      )
+
+      // Also checks that the cashier is open
+      await cashMovementsModel.record(tx, [
+        {
+          type: 'CHIP_RETURN',
+          amount: returnedAmount,
+          orderId: order.id,
+          userId: actor.id,
+        },
+        {
+          type: 'FEE',
+          amount: settlement.feeAmount,
+          orderId: order.id,
+          userId: actor.id,
+        },
+      ])
+
+      await registerPayoutParts(
+        tx,
+        order,
+        { name: 'cliente avulso', pixKey },
+        actor,
+        payload.payouts,
+        settlement.payoutAmount,
+      )
+
+      await auditsService.log(
+        {
+          actor,
+          action: 'CHIP_RETURN',
+          entity: 'ORDER',
+          entityId: order.id,
+          description: `Recompra avulsa #${order.code}: ${describeChips(returned)} (${formatBRL(returnedAmount)}, taxa de ${formatRate(feeRate)}: ${formatBRL(settlement.feeAmount)}, repasse de ${formatBRL(settlement.payoutAmount)})`,
+          metadata: {
+            type: 'BUYBACK',
+            chips: returned.map((item) => ({
+              chipId: item.chip.id,
+              price: item.chip.price,
+              quantity: item.quantity,
+            })),
+            feeRate,
+            ...settlement,
+          },
+        },
+        tx,
+      )
+
+      return {
+        order: await getDetailsOrFail(order.id, tx),
+        changeAmount: 0,
+        settlement,
+      }
+    })
+  },
+  /**
+   * Cancels a venda or recompra avulsa (admins only). Everything is undone in
+   * the open cashier: a sale takes its chips back and returns the money; a
+   * buyback gives the chips back and receives the payout again.
+   */
+  cancelWalkIn: async (
+    orderId: string,
+    actor: Actor,
+  ): Promise<OrderDetails> => {
+    return db.transaction(async (tx) => {
+      const order = await ordersModel.lock(tx, orderId)
+
+      if (!order) {
+        throw new AppError('Venda não encontrada', 404)
+      }
+
+      if (order.type === 'TAB') {
+        throw new AppError('Esta é uma comanda, não uma venda avulsa', 400)
+      }
+
+      if (order.status !== 'CLOSED') {
+        throw new AppError(
+          `Esta venda já está ${statusLabel[order.status]}`,
+          400,
+        )
+      }
+
+      const isSale = order.type === 'SALE'
+      const label = isSale ? 'a venda avulsa' : 'a recompra avulsa'
+      const { payments, payouts } = await getDetailsOrFail(orderId, tx)
+
+      if (isSale) {
+        const items = await ordersModel.getItems(tx, orderId)
+        const entering = new Map<string, number>()
+
+        for (const item of items) {
+          entering.set(
+            item.chipId,
+            (entering.get(item.chipId) ?? 0) + item.quantity,
+          )
+        }
+
+        // The chips sold must be back in the cashier
+        await assertInCirculation(tx, entering)
+
+        for (const item of items) {
+          await chipsModel.addToStock(item.chipId, item.quantity, tx)
+        }
+
+        await cashMovementsModel.record(tx, [
+          { type: 'SALE', amount: -order.total, orderId, userId: actor.id },
+          ...payments.map((payment) => ({
+            type: 'PAYMENT' as const,
+            method: payment.method,
+            amount: -payment.amount,
+            orderId,
+            userId: actor.id,
+          })),
+        ])
+      } else {
+        const returns = await ordersModel.getReturns(tx, orderId)
+
+        // The chips go back to the client: they must still be in the cashier
+        for (const item of returns) {
+          const taken = await chipsModel.removeFromStock(
+            item.chipId,
+            item.quantity,
+            tx,
+          )
+
+          if (!taken) {
+            throw new AppError(
+              `Fichas insuficientes no caixa para devolver a ${chipLabel({ price: item.unitPrice })}`,
+              400,
+            )
+          }
+        }
+
+        await cashMovementsModel.record(tx, [
+          {
+            type: 'CHIP_RETURN',
+            amount: -order.returnedAmount,
+            orderId,
+            userId: actor.id,
+          },
+          { type: 'FEE', amount: -order.feeAmount, orderId, userId: actor.id },
+          ...payouts.map((payout) => ({
+            type: 'PAYOUT' as const,
+            method: payout.method,
+            amount: -payout.amount,
+            orderId,
+            userId: actor.id,
+          })),
+        ])
+      }
+
+      await ordersModel.update(tx, orderId, {
+        status: 'CANCELED',
+        closedAt: new Date(),
+        closedById: actor.id,
+      })
+
+      const money = isSale ? order.paidAmount : order.paidOutAmount
+
+      await auditsService.log(
+        {
+          actor,
+          action: 'CANCEL',
+          entity: 'ORDER',
+          entityId: orderId,
+          description: `Cancelou ${label} #${order.code}: ${isSale ? `${formatBRL(money)} devolvidos ao cliente e fichas de volta ao caixa` : `${formatBRL(money)} recebidos de volta e fichas devolvidas ao cliente`}`,
+          metadata: {
+            type: order.type,
+            total: order.total,
+            returnedAmount: order.returnedAmount,
+            feeAmount: order.feeAmount,
+            money,
+          },
+        },
+        tx,
+      )
+
+      return getDetailsOrFail(orderId, tx)
     })
   },
   cancel: async (orderId: string, actor: Actor): Promise<OrderDetails> => {

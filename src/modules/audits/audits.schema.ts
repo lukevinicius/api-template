@@ -38,6 +38,7 @@ export const auditEntityEnum = pgEnum('audit_entity', [
   'EXCHANGE',
   'SETTINGS',
   'CASH_CLOSING',
+  'CASH_SESSION',
 ])
 
 export const auditLogs = pgTable(

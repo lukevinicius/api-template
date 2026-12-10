@@ -3,21 +3,55 @@ import { AppError } from '@/shared/utils/errors/AppError'
 import { formatBRL } from '@/shared/utils/money'
 import { auditsService } from '../audits/audits.service'
 import type { Actor } from '../audits/audits.types'
-import { cashClosingsModel } from './cash-closings.model'
+import { cashClosingsModel, cashSessionsModel } from './cash-closings.model'
 import { summarizeMovements } from './cash-closings.summary'
 import type {
   CashClosing,
   CashClosingFilters,
   CashClosingReport,
   CashMovement,
+  CashSession,
   CreateCashClosingPayload,
+  OpenCashSessionPayload,
   PendingBalance,
   PendingOrder,
 } from './cash-closings.types'
 
 type StoredClosing = NonNullable<
   Awaited<ReturnType<typeof cashClosingsModel.getById>>
->['closing']
+>
+type OpenSession = NonNullable<
+  Awaited<ReturnType<typeof cashSessionsModel.getOpen>>
+>
+
+function toCashSession({ session, openedByName }: OpenSession): CashSession {
+  return {
+    id: session.id,
+    code: session.code,
+    openingCash: session.openingCash,
+    notes: session.notes,
+    openedAt: session.openedAt,
+    openedBy: { id: session.openedById, name: openedByName },
+  }
+}
+
+async function requireOpenSession(
+  executor: Executor,
+  lock?: 'share' | 'update',
+) {
+  const session = await cashSessionsModel.getOpen(executor, lock)
+
+  if (!session) {
+    throw new AppError('O caixa está fechado', 400)
+  }
+
+  return session
+}
+
+/** The period starts when the cashier was opened (or at an older movement). */
+function periodStart(openedAt: Date, firstMovement: Date | null) {
+  return firstMovement && firstMovement < openedAt ? firstMovement : openedAt
+}
 
 function balance(orders: PendingOrder[]): PendingBalance {
   return {
@@ -80,10 +114,13 @@ async function buildReport(
   }
 }
 
-function toCashClosing(
-  closing: StoredClosing,
-  closedByName: string,
-): CashClosing {
+function toCashClosing({
+  closing,
+  closedByName,
+  sessionCode,
+  sessionOpenedAt,
+  sessionOpenedByName,
+}: StoredClosing): CashClosing {
   const { receivables, pendingPayouts, orders } = closing.snapshot
   const sumOf = (status: PendingOrder['status']) =>
     receivables.orders
@@ -93,6 +130,14 @@ function toCashClosing(
   return {
     id: closing.id,
     code: closing.code,
+    session:
+      sessionCode !== null && sessionOpenedAt && sessionOpenedByName
+        ? {
+            code: sessionCode,
+            openedAt: sessionOpenedAt,
+            openedByName: sessionOpenedByName,
+          }
+        : null,
     closedBy: { id: closing.closedById, name: closedByName },
     notes: closing.notes,
     createdAt: closing.createdAt,
@@ -148,24 +193,73 @@ async function getOrFail(cashClosingId: string, executor: Executor = db) {
     throw new AppError('Fechamento de caixa não encontrado', 404)
   }
 
-  return toCashClosing(found.closing, found.closedByName)
+  return toCashClosing(found)
 }
 
 export const cashClosingsService = {
-  /** Preview of the open period: everything since the last closing. */
-  current: async (openingCash = 0): Promise<CashClosingReport> => {
-    const [movements, previous] = await Promise.all([
+  /** The open cashier, or null when it is closed. */
+  session: async (): Promise<CashSession | null> => {
+    const session = await cashSessionsModel.getOpen()
+
+    return session ? toCashSession(session) : null
+  },
+  /** Opens the cashier with the fundo de troco: only one at a time. */
+  open: async (
+    payload: OpenCashSessionPayload,
+    actor: Actor,
+  ): Promise<CashSession> => {
+    return db.transaction(async (tx) => {
+      await cashClosingsModel.lock(tx)
+
+      const current = await cashSessionsModel.getOpen(tx)
+
+      if (current) {
+        throw new AppError(
+          `O caixa #${current.session.code} já está aberto por ${current.openedByName}`,
+          400,
+        )
+      }
+
+      const created = await cashSessionsModel.create(tx, {
+        openedById: actor.id,
+        openingCash: payload.openingCash,
+        notes: payload.notes?.trim() || null,
+      })
+
+      await auditsService.log(
+        {
+          actor,
+          action: 'CREATE',
+          entity: 'CASH_SESSION',
+          entityId: created.id,
+          description: `Abriu o caixa #${created.code} com ${formatBRL(payload.openingCash)} de fundo de troco`,
+          metadata: { openingCash: payload.openingCash },
+        },
+        tx,
+      )
+
+      return toCashSession(await requireOpenSession(tx))
+    })
+  },
+  /** Preview of the open cashier: everything since it was opened. */
+  current: async (): Promise<
+    CashClosingReport & { session: CashSession | null }
+  > => {
+    const [movements, session] = await Promise.all([
       cashClosingsModel.getOpenMovements(),
-      cashClosingsModel.getLast(),
+      cashSessionsModel.getOpen(),
     ])
     const report = await buildReport(db, movements, {
-      opening: openingCash,
+      opening: session?.session.openingCash ?? 0,
       counted: null,
     })
 
     return {
       ...report,
-      startedAt: previous?.endedAt ?? report.startedAt,
+      session: session ? toCashSession(session) : null,
+      startedAt: session
+        ? periodStart(session.session.openedAt, report.startedAt)
+        : report.startedAt,
       endedAt: new Date(),
     }
   },
@@ -176,8 +270,8 @@ export const cashClosingsService = {
     return getOrFail(cashClosingId)
   },
   /**
-   * Closes the cashier: every movement since the last closing is moved to
-   * this one, and the cash counted in the drawer is checked against the
+   * Closes the open cashier: every movement since it was opened is moved to
+   * the closing, and the cash counted in the drawer is checked against the
    * expected (fundo de troco + cash received - cash payouts).
    */
   create: async (
@@ -186,17 +280,9 @@ export const cashClosingsService = {
   ): Promise<CashClosing> => {
     return db.transaction(async (tx) => {
       await cashClosingsModel.lock(tx)
-
-      // Checked before creating it, so a refused closing does not take a code
-      if (!(await cashClosingsModel.hasOpenMovements(tx))) {
-        throw new AppError(
-          'Nenhuma movimentação desde o último fechamento de caixa',
-          400,
-        )
-      }
-
-      const openingCash = payload.openingCash ?? 0
-      const previous = await cashClosingsModel.getLast(tx)
+      // Waits for the movements in progress; new ones wait for this closing
+      const { session } = await requireOpenSession(tx, 'update')
+      const openingCash = session.openingCash
       const closing = await cashClosingsModel.create(tx, {
         closedById: actor.id,
         endedAt: new Date(),
@@ -239,11 +325,9 @@ export const cashClosingsService = {
         { opening: openingCash, counted: payload.countedCash },
         closing.id,
       )
-      // The period starts where the previous closing ended
-      const startedAt = previous?.endedAt ?? report.startedAt
 
       await cashClosingsModel.update(tx, closing.id, {
-        startedAt,
+        startedAt: periodStart(session.openedAt, report.startedAt),
         movementsCount: report.movementsCount,
         salesAmount: report.sales.total,
         salesPaidAmount: report.sales.paid,
@@ -272,6 +356,7 @@ export const cashClosingsService = {
           orders: report.orders,
         },
       })
+      await cashSessionsModel.close(tx, session.id, closing.id)
 
       const difference = report.cash.difference ?? 0
 
@@ -281,8 +366,9 @@ export const cashClosingsService = {
           action: 'CREATE',
           entity: 'CASH_CLOSING',
           entityId: closing.id,
-          description: `Fechou o caixa #${closing.code}: ${formatBRL(report.sales.total)} vendidos (${formatBRL(report.sales.onCredit)} fiado), ${formatBRL(report.received.cash + report.received.pix)} recebidos, ${formatBRL(report.payouts.total)} repassados${difference ? `, diferença de ${formatBRL(difference)} no dinheiro` : ''}`,
+          description: `Fechou o caixa #${session.code} (fechamento #${closing.code}): ${formatBRL(report.sales.total)} vendidos (${formatBRL(report.sales.onCredit)} fiado), ${formatBRL(report.received.cash + report.received.pix)} recebidos, ${formatBRL(report.payouts.total)} repassados${difference ? `, diferença de ${formatBRL(difference)} no dinheiro` : ''}`,
           metadata: {
+            cashSessionId: session.id,
             movementsCount: report.movementsCount,
             sales: report.sales,
             received: report.received,

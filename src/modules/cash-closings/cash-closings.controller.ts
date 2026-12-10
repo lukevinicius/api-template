@@ -23,16 +23,24 @@ export const cashClosingsController = new Elysia({ prefix: '/cash-closings' })
       }),
     },
   )
-  // Preview of the open period, before closing it
-  .get(
-    '/current',
-    async ({ query }) => cashClosingsService.current(query.openingCash),
+  // The open cashier (null when closed)
+  .get('/session', async () => cashClosingsService.session())
+  // Opens the cashier with the fundo de troco
+  .post(
+    '/session',
+    async ({ body, user, ip, set }) => {
+      set.status = 201
+      return cashClosingsService.open(body, { id: user.id, ip })
+    },
     {
-      query: t.Object({
-        openingCash: t.Optional(t.Numeric({ minimum: 0 })),
+      body: t.Object({
+        openingCash: centsSchema,
+        notes: t.Optional(t.Nullable(t.String({ maxLength: 500 }))),
       }),
     },
   )
+  // Preview of the open cashier, before closing it
+  .get('/current', async () => cashClosingsService.current())
   .get('/:cashClosingId', async ({ params }) =>
     cashClosingsService.get(params.cashClosingId),
   )
@@ -45,7 +53,6 @@ export const cashClosingsController = new Elysia({ prefix: '/cash-closings' })
     {
       body: t.Object({
         countedCash: centsSchema,
-        openingCash: t.Optional(centsSchema),
         notes: t.Optional(t.Nullable(t.String({ maxLength: 500 }))),
       }),
     },

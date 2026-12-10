@@ -8,6 +8,7 @@ import {
   pgTable,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core'
 import { orders, paymentMethodEnum } from '../orders/orders.schema'
 import { users } from '../users/users.schema'
@@ -94,5 +95,40 @@ export const cashMovements = pgTable(
     index('cash_movements_open_idx')
       .on(table.createdAt)
       .where(sql`${table.cashClosingId} is null`),
+  ],
+)
+
+export const cashSessionStatusEnum = pgEnum('cash_session_status', [
+  'OPEN',
+  'CLOSED',
+])
+
+/**
+ * Caixa aberto: opened with the fundo de troco, closed by a cash closing.
+ * Chips and money only move while a cashier is open, and only one at a time.
+ */
+export const cashSessions = pgTable(
+  'cash_sessions',
+  {
+    id: text('id')
+      .$defaultFn(() => createId())
+      .primaryKey(),
+    code: integer('code').generatedAlwaysAsIdentity().notNull().unique(),
+    status: cashSessionStatusEnum('status').default('OPEN').notNull(),
+    openedById: text('opened_by_id')
+      .notNull()
+      .references(() => users.id),
+    openingCash: integer('opening_cash').notNull(), // in cents, fundo de troco
+    notes: text('notes'),
+    cashClosingId: text('cash_closing_id')
+      .unique()
+      .references(() => cashClosings.id),
+    openedAt: timestamp('opened_at').notNull().defaultNow(),
+    closedAt: timestamp('closed_at'),
+  },
+  (table) => [
+    uniqueIndex('cash_sessions_open_unique')
+      .on(table.status)
+      .where(sql`${table.status} = 'OPEN'`),
   ],
 )

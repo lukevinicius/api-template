@@ -12,8 +12,10 @@ import {
   type SQL,
   sql,
 } from 'drizzle-orm'
+import { alias } from 'drizzle-orm/pg-core'
 import { db, type Executor } from '@/config/database'
 import { schema } from '@/database/schema'
+import { AppError } from '@/shared/utils/errors/AppError'
 import type { OrderInfo } from './cash-closings.summary'
 import type {
   CashClosingFilters,
@@ -22,7 +24,8 @@ import type {
   PendingOrder,
 } from './cash-closings.types'
 
-const { cashClosings, cashMovements, orders, clients, users } = schema
+const { cashClosings, cashMovements, cashSessions, orders, clients, users } =
+  schema
 
 // Any constant key: serializes the cash closings
 const CLOSING_LOCK_KEY = 7_420_001
@@ -46,12 +49,56 @@ const pendingColumns = {
   closedAt: orders.closedAt,
 }
 
+// Name of walk-in orders, which have no client
+const walkInName = sql<string>`coalesce(${clients.name}, case ${orders.type} when 'SALE' then 'Venda avulsa' when 'BUYBACK' then 'Recompra avulsa' else '' end)`
+
+export const cashSessionsModel = {
+  /**
+   * The open cashier. `share` makes a movement wait for a closing in
+   * progress (and then fail, as the cashier is closed); `update` makes the
+   * closing wait for the movements in progress.
+   */
+  getOpen: async (executor: Executor = db, lock?: 'share' | 'update') => {
+    const query = executor
+      .select({ session: cashSessions, openedByName: users.name })
+      .from(cashSessions)
+      .innerJoin(users, eq(users.id, cashSessions.openedById))
+      .where(eq(cashSessions.status, 'OPEN'))
+    const [row] = lock
+      ? await query.for(lock, { of: cashSessions })
+      : await query
+
+    return row ?? null
+  },
+  create: async (tx: Executor, payload: typeof cashSessions.$inferInsert) => {
+    const [session] = await tx.insert(cashSessions).values(payload).returning()
+
+    return session as typeof cashSessions.$inferSelect
+  },
+  close: async (tx: Executor, sessionId: string, cashClosingId: string) => {
+    await tx
+      .update(cashSessions)
+      .set({ status: 'CLOSED', cashClosingId, closedAt: new Date() })
+      .where(eq(cashSessions.id, sessionId))
+  },
+}
+
 export const cashMovementsModel = {
-  /** Registers the financial movements of an order (zero amounts skipped). */
+  /**
+   * Registers the financial movements of an order (zero amounts skipped).
+   * Chips and money only move while the cashier is open.
+   */
   record: async (tx: Executor, payload: CashMovementPayload[]) => {
     const values = payload.filter((movement) => movement.amount !== 0)
 
     if (values.length === 0) return
+
+    if (!(await cashSessionsModel.getOpen(tx, 'share'))) {
+      throw new AppError(
+        'O caixa está fechado. Abra o caixa antes de vender, receber ou pagar',
+        400,
+      )
+    }
 
     await tx.insert(cashMovements).values(values)
   },
@@ -60,15 +107,6 @@ export const cashMovementsModel = {
 export const cashClosingsModel = {
   lock: async (tx: Executor) => {
     await tx.execute(sql`select pg_advisory_xact_lock(${CLOSING_LOCK_KEY})`)
-  },
-  hasOpenMovements: async (executor: Executor = db) => {
-    const [row] = await executor
-      .select({ id: cashMovements.id })
-      .from(cashMovements)
-      .where(isNull(cashMovements.cashClosingId))
-      .limit(1)
-
-    return Boolean(row)
   },
   getOpenMovements: async (
     executor: Executor = db,
@@ -140,9 +178,9 @@ export const cashClosingsModel = {
     if (orderIds.length === 0) return info
 
     const rows = await executor
-      .select({ id: orders.id, code: orders.code, clientName: clients.name })
+      .select({ id: orders.id, code: orders.code, clientName: walkInName })
       .from(orders)
-      .innerJoin(clients, eq(clients.id, orders.clientId))
+      .leftJoin(clients, eq(clients.id, orders.clientId))
       .where(inArray(orders.id, orderIds))
 
     for (const row of rows) {
@@ -204,10 +242,19 @@ export const cashClosingsModel = {
       .where(eq(cashClosings.id, cashClosingId))
   },
   getById: async (cashClosingId: string, executor: Executor = db) => {
+    const openedBy = alias(users, 'opened_by')
     const [closing] = await executor
-      .select({ closing: cashClosings, closedByName: users.name })
+      .select({
+        closing: cashClosings,
+        closedByName: users.name,
+        sessionCode: cashSessions.code,
+        sessionOpenedAt: cashSessions.openedAt,
+        sessionOpenedByName: openedBy.name,
+      })
       .from(cashClosings)
       .innerJoin(users, eq(users.id, cashClosings.closedById))
+      .leftJoin(cashSessions, eq(cashSessions.cashClosingId, cashClosings.id))
+      .leftJoin(openedBy, eq(openedBy.id, cashSessions.openedById))
       .where(eq(cashClosings.id, cashClosingId))
 
     return closing ?? null

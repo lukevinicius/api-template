@@ -29,6 +29,13 @@
       "when": 1793800266493,
       "tag": "0003_backfill_cash_movements",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796862547359,
+      "tag": "0004_cash_sessions_and_walk_in",
+      "breakpoints": true
     }
   ]
 }

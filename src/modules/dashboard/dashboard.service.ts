@@ -76,7 +76,13 @@ export const dashboardService = {
           quantity: sumOf(orderChipReturns.quantity),
         })
         .from(orderChipReturns)
-        .where(and(...periodConditions(orderChipReturns.createdAt, period))),
+        .innerJoin(orders, eq(orders.id, orderChipReturns.orderId))
+        .where(
+          and(
+            validOrder,
+            ...periodConditions(orderChipReturns.createdAt, period),
+          ),
+        ),
       // Current state: every chip sold that has not come back yet
       db
         .select({
@@ -97,7 +103,11 @@ export const dashboardService = {
         .select({
           feeProfit: sumOf(orders.feeAmount),
           payout: sumOf(orders.payoutAmount),
-          ordersCount: sql<number>`count(*)`.mapWith(Number),
+          // Comandas only: walk-in sales and buybacks are not counted
+          ordersCount:
+            sql<number>`count(*) filter (where ${orders.type} = 'TAB')`.mapWith(
+              Number,
+            ),
         })
         .from(orders)
         .where(closedInPeriod),
@@ -111,7 +121,11 @@ export const dashboardService = {
           ),
         })
         .from(orderPayments)
-        .where(and(...periodConditions(orderPayments.createdAt, period))),
+        // Canceled walk-in sales gave the money back
+        .innerJoin(orders, eq(orders.id, orderPayments.orderId))
+        .where(
+          and(validOrder, ...periodConditions(orderPayments.createdAt, period)),
+        ),
       db
         .select({
           chipId: chips.id,

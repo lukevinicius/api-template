@@ -3,6 +3,7 @@ import { refreshTokens } from '../modules/auth/auth.schema'
 import {
   cashClosings,
   cashMovements,
+  cashSessions,
 } from '../modules/cash-closings/cash-closings.schema'
 import { chips } from '../modules/chips/chips.schema'
 import { clients } from '../modules/clients/clients.schema'
@@ -43,4 +44,5 @@ export const schema = {
   auditLogs,
   cashClosings,
   cashMovements,
+  cashSessions,
 }

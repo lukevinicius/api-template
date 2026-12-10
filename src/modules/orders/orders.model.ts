@@ -39,8 +39,10 @@ const summaryColumns = {
   id: orders.id,
   code: orders.code,
   status: orders.status,
+  type: orders.type,
   clientId: orders.clientId,
-  clientName: clients.name,
+  // Walk-in orders have no client
+  clientName: sql<string>`coalesce(${clients.name}, case ${orders.type} when 'SALE' then 'Venda avulsa' when 'BUYBACK' then 'Recompra avulsa' else '' end)`,
   total: orders.total,
   paidAmount: orders.paidAmount,
   returnedAmount: orders.returnedAmount,
@@ -78,6 +80,7 @@ export const ordersModel = {
     const conditions: SQL[] = [isNull(orders.deletedAt)]
 
     if (filters.status) conditions.push(eq(orders.status, filters.status))
+    if (filters.type) conditions.push(eq(orders.type, filters.type))
     if (filters.clientId) conditions.push(eq(orders.clientId, filters.clientId))
     if (filters.search)
       conditions.push(ilike(clients.name, `%${escapeLike(filters.search)}%`))
@@ -88,7 +91,7 @@ export const ordersModel = {
       db
         .select(summaryColumns)
         .from(orders)
-        .innerJoin(clients, eq(clients.id, orders.clientId))
+        .leftJoin(clients, eq(clients.id, orders.clientId))
         .leftJoin(chipsCount, eq(chipsCount.orderId, orders.id))
         .where(where)
         // Open orders first, then the ones awaiting settlement, newest first
@@ -101,7 +104,7 @@ export const ordersModel = {
       db
         .select({ value: count() })
         .from(orders)
-        .innerJoin(clients, eq(clients.id, orders.clientId))
+        .leftJoin(clients, eq(clients.id, orders.clientId))
         .where(where),
     ])
 
@@ -137,7 +140,7 @@ export const ordersModel = {
         closedByName: closedBy.name,
       })
       .from(orders)
-      .innerJoin(clients, eq(clients.id, orders.clientId))
+      .leftJoin(clients, eq(clients.id, orders.clientId))
       .innerJoin(openedBy, eq(openedBy.id, orders.openedById))
       .leftJoin(closedBy, eq(closedBy.id, orders.closedById))
       .leftJoin(chipsCount, eq(chipsCount.orderId, orders.id))
@@ -275,6 +278,12 @@ export const ordersModel = {
   },
   getItems: async (tx: Executor, orderId: string) => {
     return tx.select().from(orderItems).where(eq(orderItems.orderId, orderId))
+  },
+  getReturns: async (tx: Executor, orderId: string) => {
+    return tx
+      .select()
+      .from(orderChipReturns)
+      .where(eq(orderChipReturns.orderId, orderId))
   },
   getItem: async (tx: Executor, orderId: string, itemId: string) => {
     const [item] = await tx

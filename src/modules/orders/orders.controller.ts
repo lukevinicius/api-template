@@ -1,8 +1,12 @@
 import { Elysia, t } from 'elysia'
 import { authPlugin } from '@/shared/auth/auth.plugin'
-import { STAFF_ROLES } from '@/shared/auth/roles'
+import { ADMIN_ROLES, STAFF_ROLES } from '@/shared/auth/roles'
 import { optionalEnum } from '@/shared/utils/schema'
-import { orderStatusEnum, payoutMethodEnum } from './orders.schema'
+import {
+  orderStatusEnum,
+  orderTypeEnum,
+  payoutMethodEnum,
+} from './orders.schema'
 import { ordersService } from './orders.service'
 
 // Money payments; chips are only received when closing the order
@@ -27,6 +31,14 @@ const payoutsSchema = t.Array(
   { minItems: 1, maxItems: 10 },
 )
 
+const chipsSchema = t.Array(
+  t.Object({
+    chipId: t.String({ minLength: 1 }),
+    quantity: t.Integer({ minimum: 0, maximum: 100_000 }),
+  }),
+  { minItems: 1, maxItems: 100 },
+)
+
 // Orders can be managed by admins and sellers
 export const ordersController = new Elysia({ prefix: '/orders' })
   .use(authPlugin)
@@ -36,6 +48,7 @@ export const ordersController = new Elysia({ prefix: '/orders' })
     async ({ query }) =>
       ordersService.fetch({
         status: query.status,
+        type: query.type,
         search: query.search,
         clientId: query.clientId,
         page: query.page,
@@ -44,12 +57,51 @@ export const ordersController = new Elysia({ prefix: '/orders' })
     {
       query: t.Object({
         status: optionalEnum(orderStatusEnum.enumValues),
+        type: optionalEnum(orderTypeEnum.enumValues),
         search: t.Optional(t.String()),
         clientId: t.Optional(t.String()),
         page: t.Optional(t.Numeric({ minimum: 1 })),
         pageSize: t.Optional(t.Numeric({ minimum: 1 })),
       }),
     },
+  )
+  // Venda avulsa: chips sold and paid on the spot, without a client
+  .post(
+    '/walk-in/sale',
+    async ({ body, user, ip, set }) => {
+      set.status = 201
+      return ordersService.sell(body, { id: user.id, ip })
+    },
+    {
+      body: t.Object({
+        chips: chipsSchema,
+        payments: paymentsSchema,
+        notes: notesSchema,
+      }),
+    },
+  )
+  // Recompra avulsa: chips bought back on the spot, minus the fee
+  .post(
+    '/walk-in/buyback',
+    async ({ body, user, ip, set }) => {
+      set.status = 201
+      return ordersService.buyBack(body, { id: user.id, ip })
+    },
+    {
+      body: t.Object({
+        chips: chipsSchema,
+        payouts: payoutsSchema,
+        pixKey: t.Optional(t.Nullable(t.String({ maxLength: 140 }))),
+        notes: notesSchema,
+      }),
+    },
+  )
+  // Only admins undo a venda or recompra avulsa
+  .post(
+    '/walk-in/:orderId/cancel',
+    async ({ params, user, ip }) =>
+      ordersService.cancelWalkIn(params.orderId, { id: user.id, ip }),
+    { auth: ADMIN_ROLES },
   )
   .get('/:orderId', async ({ params }) => ordersService.get(params.orderId))
   .get('/:orderId/history', async ({ params }) =>

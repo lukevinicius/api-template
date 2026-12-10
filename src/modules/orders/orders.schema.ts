@@ -1,6 +1,7 @@
 import { createId } from '@paralleldrive/cuid2'
 import { sql } from 'drizzle-orm'
 import {
+  check,
   index,
   integer,
   pgEnum,
@@ -30,6 +31,11 @@ export const paymentMethodEnum = pgEnum('payment_method', [
   'CHIPS',
 ])
 
+// TAB: comanda of a client (fiado up to the limit, chips returned later)
+// SALE: venda avulsa, chips sold and paid on the spot, without a client
+// BUYBACK: recompra avulsa, chips bought back on the spot (with the fee)
+export const orderTypeEnum = pgEnum('order_type', ['TAB', 'SALE', 'BUYBACK'])
+
 // How the cashier pays the client back (repasse)
 export const payoutMethodEnum = pgEnum('payout_method', ['CASH', 'PIX'])
 
@@ -41,9 +47,8 @@ export const orders = pgTable(
       .$defaultFn(() => createId())
       .primaryKey(),
     code: integer('code').generatedAlwaysAsIdentity().notNull().unique(), // número da comanda
-    clientId: text('client_id')
-      .notNull()
-      .references(() => clients.id),
+    type: orderTypeEnum('type').default('TAB').notNull(),
+    clientId: text('client_id').references(() => clients.id), // null on SALE and BUYBACK
     openedById: text('opened_by_id')
       .notNull()
       .references(() => users.id),
@@ -65,6 +70,12 @@ export const orders = pgTable(
   (table) => [
     index('orders_status_idx').on(table.status),
     index('orders_client_id_idx').on(table.clientId),
+    index('orders_type_idx').on(table.type),
+    // Comandas have a client; walk-in sales and buybacks do not
+    check(
+      'orders_client_by_type',
+      sql`(${table.type} = 'TAB') = (${table.clientId} is not null)`,
+    ),
     // A client has a single open order at a time
     uniqueIndex('orders_client_open_unique')
       .on(table.clientId)

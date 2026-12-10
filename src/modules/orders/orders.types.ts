@@ -1,12 +1,14 @@
 import type { PixKeyType } from '../clients/clients.types'
 import type {
   orderStatusEnum,
+  orderTypeEnum,
   paymentMethodEnum,
   payoutMethodEnum,
 } from './orders.schema'
 import type { Settlement } from './orders.settlement'
 
 export type OrderStatus = (typeof orderStatusEnum.enumValues)[number]
+export type OrderType = (typeof orderTypeEnum.enumValues)[number]
 export type PaymentMethod = (typeof paymentMethodEnum.enumValues)[number]
 export type PayoutMethod = (typeof payoutMethodEnum.enumValues)[number]
 // Payments the client makes with money (advances and the rest of the debt)
@@ -14,6 +16,7 @@ export type MoneyMethod = Exclude<PaymentMethod, 'CHIPS'>
 
 export interface OrderFilters {
   status?: OrderStatus
+  type?: OrderType
   clientId?: string
   search?: string // client name
   page?: number
@@ -60,7 +63,7 @@ export interface PaymentPayload {
 }
 
 export interface ClosePayload {
-  returnedChips?: { chipId: string; quantity: number }[]
+  returnedChips?: ChipQuantity[]
   // Optional: what is left can be paid now (in full or in part) or later
   payments?: PaymentPart[] // when the client still owes after the chips
   payouts?: PayoutPart[] // when the house owes the client a repasse
@@ -75,11 +78,32 @@ export interface SettlePayload {
   payouts?: PayoutPart[]
 }
 
+export interface ChipQuantity {
+  chipId: string
+  quantity: number
+}
+
+/** Venda avulsa: chips sold without a client, paid in full on the spot. */
+export interface WalkInSalePayload {
+  chips: ChipQuantity[]
+  payments: PaymentPart[]
+  notes?: string | null
+}
+
+/** Recompra avulsa: chips bought back on the spot, minus the fee. */
+export interface WalkInBuybackPayload {
+  chips: ChipQuantity[]
+  payouts: PayoutPart[]
+  pixKey?: string | null // required for PIX payouts
+  notes?: string | null
+}
+
 export interface OrderSummary {
   id: string
   code: number
   status: OrderStatus
-  clientId: string
+  type: OrderType
+  clientId: string | null // null on walk-in orders (SALE and BUYBACK)
   clientName: string
   total: number
   paidAmount: number
@@ -140,7 +164,7 @@ export interface OrderChipReturnDetails {
 }
 
 export interface OrderDetails extends OrderSummary {
-  client: {
+  client: null | {
     id: string
     name: string
     document: string | null
